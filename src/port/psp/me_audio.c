@@ -10,6 +10,8 @@
 #ifdef PORT_ME_AUDIO
 extern int port_me_available(void);
 extern int port_me_done(void);
+extern int port_me_rebooting(void);
+extern void port_me_poll_log(void);
 extern int port_me_begin(int (*func)(int), int param);
 extern void port_me_disable(const char* why);
 extern void port_me_park(void);
@@ -48,7 +50,8 @@ int port_me_start(void) { return port_me_available(); }
 /* Main CPU: start a task if jobs are pending and the ME is idle. */
 void port_me_kick(void) {
     MixShared* sh = (MixShared*) ((uintptr_t) &gMixShared | 0x40000000u);
-    if (port_me_available() && port_me_done() && sh->completed != sh->submitted) {
+    port_me_poll_log();
+    if (port_me_available() && !port_me_rebooting() && port_me_done() && sh->completed != sh->submitted) {
         port_me_begin(me_mix_run, 0);
     }
 }

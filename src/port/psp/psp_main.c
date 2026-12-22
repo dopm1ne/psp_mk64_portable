@@ -55,9 +55,31 @@ static int exit_callback(UNUSED int arg1, UNUSED int arg2, UNUSED void* common) 
     return 0;
 }
 
+#ifdef PORT_ME_AUDIO
+static int power_callback(UNUSED int unknown, int power_info, UNUSED void* common) {
+    extern void port_me_on_suspend(void);
+    extern void port_me_on_resume(int power_info);
+    if (power_info & PSP_POWER_CB_SUSPENDING) {
+        port_me_on_suspend();
+    }
+    if (power_info & (PSP_POWER_CB_RESUMING | PSP_POWER_CB_RESUME_COMPLETE)) {
+        port_me_on_resume(power_info);
+    }
+    return 0;
+}
+#endif
+
 static int callback_thread(UNUSED SceSize args, UNUSED void* argp) {
     int cbid = sceKernelCreateCallback("Exit Callback", exit_callback, NULL);
     sceKernelRegisterExitCallback(cbid);
+#ifdef PORT_ME_AUDIO
+    {
+        int pcbid = sceKernelCreateCallback("Power Callback", power_callback, NULL);
+        if (pcbid >= 0) {
+            scePowerRegisterCallback(-1, pcbid);
+        }
+    }
+#endif
     sceKernelSleepThreadCB();
     return 0;
 }

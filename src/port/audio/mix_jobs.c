@@ -141,12 +141,37 @@ void port_mix_submit(void) {
 
 static void wait_for(uint32_t target) {
     extern int sceKernelDelayThread(unsigned int us);
+    extern int port_me_recover(void);
+    extern int port_me_rebooting(void);
     unsigned int t0;
+    int recovered = 0;
+    int reboot_wait = 0;
     if (!sUseMe || (int32_t) (SHARED->completed - target) >= 0) return;
     t0 = port_time_us();
     while ((int32_t) (SHARED->completed - target) < 0) {
+        if (port_me_rebooting()) {
+            reboot_wait = 1;
+            if (port_time_us() - t0 <= 600000u) {
+                sceKernelDelayThread(200);
+                continue;
+            }
+        } else if (reboot_wait) {
+            /* PRX finished rebooting the ME; give the pending job a fresh budget. */
+            reboot_wait = 0;
+            t0 = port_time_us();
+        }
         port_me_kick(); /* the task may have ended just as the job was submitted */
+        if (!recovered && port_time_us() - t0 > 250000u) {
+            recovered = 1;
+            if (port_me_recover()) {
+                t0 = port_time_us();
+                port_me_kick();
+                continue;
+            }
+            goto fallback_cpu;
+        }
         if (port_time_us() - t0 > 500000u) {
+fallback_cpu:
             /* The ME stopped answering: finish on the main CPU and stay there. */
             PORT_LOG("audio: the Media Engine timed out at job %u of %u: back to the main CPU\n", (unsigned) SHARED->completed, (unsigned) target);
             port_me_stop();

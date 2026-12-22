@@ -29,6 +29,9 @@ extern u32 port_time_us(void);
 static struct MeShare sMeShareMem __attribute__((aligned(64)));
 static volatile struct MeShare* sMe; /* the uncached alias; the only pointer ever used */
 static int sMeAvailable;
+static volatile int sSuspending;
+static volatile int sResumeHandled;
+static u32 sLastLoggedReboot;
 
 /* mk64k.prx finds this by scanning the EBOOT image for the magic. */
 static struct { u32 magic[4]; volatile struct MeShare* me; u32 pad[3]; } sMeShareBlock __attribute__((aligned(16), used)) = {
@@ -42,18 +45,29 @@ static int me_ping(int x) {
 
 int port_me_available(void) { return sMeAvailable; }
 int port_me_done(void) { return sMe != NULL && sMe->done; }
+int port_me_rebooting(void) { return sMe != NULL && sMe->reboot_req != sMe->reboot_done; }
+int port_me_wait(u32 timeout_us);
+
+/* Log any completed PRX reboot from the main thread (port_log is not thread-safe). */
+void port_me_poll_log(void) {
+    if (sMe != NULL && sMe->reboot_done != sLastLoggedReboot) {
+        sLastLoggedReboot = sMe->reboot_done;
+        PORT_LOG("me: rebooted after resume (%u, alive %u)\n", (unsigned) sLastLoggedReboot, (unsigned) sMe->alive);
+    }
+}
 
 /* Park the ME before the app exits: its loop polls the share line, which
  * lives in this app's memory and is freed on exit. */
 void port_me_park(void) {
     if (sMe != NULL) {
+        port_me_wait(50 * 1000);
         sMe->init = 0;
         __asm__ volatile ("sync");
     }
 }
 
 int port_me_begin(int (*func)(int), int param) {
-    if (!sMeAvailable) return -1;
+    if (!sMeAvailable || sSuspending || port_me_rebooting()) return -1;
     if (!sMe->done) return -2; /* one function at a time */
     sMe->done = 0;
     sMe->result = 0;
@@ -67,8 +81,10 @@ int port_me_begin(int (*func)(int), int param) {
 
 /* 1 when done, 0 on timeout. */
 int port_me_wait(u32 timeout_us) {
-    u32 t0 = port_time_us();
+    u32 t0;
     int polls = 0;
+    if (sMe == NULL) return 1;
+    t0 = port_time_us();
     while (!sMe->done) {
         if (port_time_us() - t0 > timeout_us) return 0;
         if (++polls > 200) sceKernelDelayThread(50);
@@ -81,6 +97,60 @@ void port_me_disable(const char* why) {
         PORT_LOG("me: disabled: %s (alive %u, spins %u)\n", why, sMe->alive, sMe->spins);
     }
     sMeAvailable = 0;
+}
+
+/* Power-callback hooks (called on callback_thread; must not call PORT_LOG). */
+void port_me_on_suspend(void) {
+    if (!sMeAvailable || sMe == NULL) return;
+    sSuspending = 1;
+    sResumeHandled = 0;
+    __asm__ volatile ("sync");
+    port_me_wait(20 * 1000); /* let an in-flight audio job finish before ME power-down */
+}
+
+void port_me_on_resume(int power_info) {
+    if (!sMeAvailable || sMe == NULL) return;
+    /* RESUMING and RESUME_COMPLETE both fire for one wake on most firmwares;
+     * deduplicate while still handling RESUME_COMPLETE-only firmwares. */
+    if (power_info & 0x00020000 /* PSP_POWER_CB_RESUMING */) {
+        sResumeHandled = 1;
+    } else if (sResumeHandled) {
+        sResumeHandled = 0;
+        return;
+    }
+    sSuspending = 0;
+    if (sMe->reboot_req == sMe->reboot_done) {
+        sMe->reboot_req = sMe->reboot_done + 1;
+        __asm__ volatile ("sync");
+    }
+}
+
+/* Main-thread fallback recovery if the ME stopped answering (e.g. a resume
+ * whose power callback arrived late or was missed).  Returns 1 if online. */
+int port_me_recover(void) {
+    u32 t0, req;
+    if (!sMeAvailable || sMe == NULL) return 0;
+    sSuspending = 0;
+    if (sMe->reboot_req == sMe->reboot_done) {
+        sMe->reboot_req = sMe->reboot_done + 1;
+        __asm__ volatile ("sync");
+    }
+    req = sMe->reboot_req;
+    t0 = port_time_us();
+    while (sMe->reboot_done != req) {
+        if (port_time_us() - t0 > 250 * 1000) {
+            PORT_LOG("me: recovery reboot timed out (req %u, done %u)\n", (unsigned) req, (unsigned) sMe->reboot_done);
+            return 0;
+        }
+        sceKernelDelayThread(2000);
+    }
+    port_me_poll_log();
+    if (port_me_begin(me_ping, 0x1234) != 0 || !port_me_wait(100 * 1000) || sMe->result != (0x1234 ^ (int) ME_PING_MAGIC)) {
+        PORT_LOG("me: recovery ping failed (done %u, result %08X)\n", sMe->done, (unsigned) sMe->result);
+        return 0;
+    }
+    PORT_LOG("me: recovered and back online\n");
+    return 1;
 }
 
 static void me_probe(void) {
